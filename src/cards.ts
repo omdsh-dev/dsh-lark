@@ -25,6 +25,7 @@
  * @module dsh-lark-channel/cards
  */
 
+import { presetLabelCopy } from './permission.ts'
 import { formatByteSize } from './format.ts'
 
 /**
@@ -132,10 +133,21 @@ function line(
  * @param state - which ink the title uses; only that one pair is declared.
  * @param summary - the notification line shown outside the card.
  * @param elements - body elements, already margined.
+ * @param alsoInk - further states whose ink an element names, for a card whose
+ * body borrows an accent the heading does not use.
  * @returns a schema 2.0 card object.
  */
-function card(state: CardState, summary: Copy, elements: readonly object[]): object {
-  const ink = INK[state]
+function card(
+  state: CardState,
+  summary: Copy,
+  elements: readonly object[],
+  alsoInk: readonly CardState[] = [],
+): object {
+  // Only the pairs a card declares resolve: an element naming an undeclared
+  // token makes the platform refuse the WHOLE card (Feishu answers
+  // "invalid color: dsh_ink_warning" and sends nothing), so a body that needs
+  // a second accent has to say so here.
+  const inks = [state, ...alsoInk.filter(other => other !== state)]
   return {
     schema: '2.0',
     config: {
@@ -147,7 +159,9 @@ function card(state: CardState, summary: Copy, elements: readonly object[]): obj
       streaming_mode: false,
       summary: { content: summary.zh, i18n_content: { zh_cn: summary.zh, en_us: summary.en } },
       style: {
-        color: { [ink.token]: { light_mode: ink.light, dark_mode: ink.dark } },
+        color: Object.fromEntries(
+          inks.map(name => [INK[name].token, { light_mode: INK[name].light, dark_mode: INK[name].dark }]),
+        ),
       },
     },
     body: {
@@ -936,7 +950,7 @@ export function statusCard(input: {
         // should not be something you discover by noticing no card arrived.
         : field(
           STATUS.preset,
-          input.preset.value,
+          presetTitled(input.preset.value, input.preset.name),
           isUnconfinedRow(input.preset) ? STATUS.presetOpen : undefined,
         ),
       ...input.pendingApprovals === 0
@@ -1208,17 +1222,36 @@ export function permissionCard(input: {
   readonly presets: readonly PresetRow[]
   readonly valueFor: (preset: string) => object
 }): object {
-  const current = input.current ?? PERMISSION.unknown.zh
-  return card('warning', fill(PERMISSION.summary, current), [
-    ...heading('warning', PERMISSION.title, PERMISSION.context),
+  const current: Line = input.current === undefined
+    ? PERMISSION.unknown
+    : presetTitled(input.current)
+  // The picker reads as an ordinary command result: every other command's card
+  // opens with the same blue title, and a warning-toned heading made this one
+  // look like something had gone wrong. The risk is carried where it belongs,
+  // on the unconfined row, not on the whole card.
+  //
+  // That row borrows the warning ink only when it is the one IN FORCE — an
+  // unconfined preset merely on offer stays an ordinary option. The card has to
+  // declare that ink for exactly those cases: naming a colour it did not
+  // declare is refused by the platform with nothing sent, which is how the
+  // picker vanished on a session already open.
+  const warningInForce = input.presets.some(preset =>
+    preset.value === input.current && isUnconfinedRow(preset))
+  return card('info', fillLine(PERMISSION.summary, current), [
+    ...heading('info', PERMISSION.title, PERMISSION.context),
     ...input.presets.map(preset => preset.value === input.current
-      ? settledRow(labelOf(preset), describePreset(preset), PERMISSION.inUse, INK.warning.token)
+      ? settledRow(
+        labelOf(preset),
+        describePreset(preset),
+        PERMISSION.inUse,
+        isUnconfinedRow(preset) ? INK.warning.token : INK.info.token,
+      )
       : optionRow(
         { label: labelOf(preset), description: describePreset(preset) },
         input.valueFor(preset.value),
       )),
     ...footer(PERMISSION.foot),
-  ])
+  ], warningInForce ? ['warning'] : [])
 }
 
 /**
@@ -1235,15 +1268,52 @@ export interface PresetRow {
 }
 
 /**
+ * Join this module's copy to a value that may itself be bilingual, keeping
+ * both languages aligned instead of pasting one language into both.
+ * @param copy - the localized sentence with a `%s` slot.
+ * @param value - the value to put in the slot.
+ * @returns one copy carrying both languages.
+ */
+function fillLine(copy: Copy, value: Line): Copy {
+  if (!isCopy(value)) return fill(copy, value)
+  return { zh: copy.zh.replace('%s', value.zh), en: copy.en.replace('%s', value.en) }
+}
+
+/**
+ * One preset named for a card: the key `/permission` takes, with the name a
+ * chat uses for it beside it. Both languages travel together, because a
+ * Chinese-only label is untranslated copy on an English card.
+ * @param value - the preset key.
+ * @param name - the label the deployment published, when it published one.
+ * @returns a card line.
+ */
+function presetNameLine(value: string, name?: string | undefined): Line {
+  const label = presetLabelCopy(value, name)
+  if (typeof label === 'string') return label === value ? value : `${value} · ${label}`
+  return { zh: `${value} · ${label.zh}`, en: `${value} · ${label.en}` }
+}
+
+/**
+ * One preset named for a title or a summary: the name first, with the key it
+ * is switched by in parentheses when the two differ.
+ * @param value - the preset key.
+ * @param name - the label the deployment published, when it published one.
+ * @returns a card line.
+ */
+function presetTitled(value: string, name?: string | undefined): Line {
+  const label = presetLabelCopy(value, name)
+  if (typeof label === 'string') return label
+  return { zh: `${label.zh}（${value}）`, en: `${label.en} (${value})` }
+}
+
+/**
  * How a row is labelled: the preset's own value, which is what a person types
- * into `/permission`, with the host's display name beside it when it differs.
+ * into `/permission`, with a human name beside it when one differs from it.
  * @param preset - the row's preset.
  * @returns the label line.
  */
-function labelOf(preset: PresetRow): string {
-  return preset.name === undefined || preset.name === preset.value
-    ? preset.value
-    : `${preset.value} · ${preset.name}`
+function labelOf(preset: PresetRow): Line {
+  return presetNameLine(preset.value, preset.name)
 }
 
 /** What the settled picker says, in each of its two endings. */
@@ -1281,7 +1351,7 @@ export function settledPermissionCard(input: {
 }): object {
   const stage = input.stage ?? 'done'
   const state: CardState = isUnconfinedRow(input.preset) ? 'warning' : 'success'
-  const title = fill(PERMISSION_SETTLED[stage], input.preset.value)
+  const title = fillLine(PERMISSION_SETTLED[stage], presetTitled(input.preset.value, input.preset.name))
   const context = stage === 'done'
     ? describePreset(input.preset) ?? PERMISSION_SETTLED.plain
     : stage === 'held' ? PERMISSION_SETTLED.heldContext : PERMISSION_SETTLED.switchingContext

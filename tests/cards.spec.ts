@@ -480,6 +480,26 @@ describe('card foundation', () => {
         presets: [{ value: 'workspace-write' }, { value: 'danger-full-access', name: 'Danger' }],
         valueFor: () => ({}),
       }),
+      // The row IN FORCE borrows the warning ink, so the picker on an already
+      // open session is the card that names a colour the plain heading does
+      // not declare. This is the state `/permission` went missing in: the
+      // platform refuses the card with "invalid color", and a chat sees only
+      // silence because the send is what failed.
+      permissionCard({
+        current: 'danger-full-access',
+        presets: [
+          { value: 'workspace-write', sandbox: 'workspace-write', approval: 'ask' },
+          { value: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' },
+        ],
+        valueFor: () => ({}),
+      }),
+      // Same shape with no table to read: the knobs are unknown and the row is
+      // judged by its name, which must reach the same declared ink.
+      permissionCard({
+        current: 'danger-full-access',
+        presets: [{ value: 'danger-full-access', name: 'Danger' }],
+        valueFor: () => ({}),
+      }),
       settledPermissionCard({ preset: { value: 'danger-full-access' } }),
       settledPermissionCard({ preset: { value: 'workspace-write' }, stage: 'switching' }),
       settledPermissionCard({ preset: { value: 'a-preset-only-this-deployment-knows' } }),
