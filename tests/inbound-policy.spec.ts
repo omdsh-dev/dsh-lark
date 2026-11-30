@@ -406,4 +406,14 @@ describe('transport options', () => {
     expect(narrowed.policy?.dmAllowlist).toEqual(['ou_ops'])
     expect(narrowed.policy?.groupAllowlist).toEqual(['oc_team'])
   })
+
+  it('does not let a connection that stopped answering read as open', () => {
+    // The SDK's pong watchdog is disabled unless a timeout is given: a peer
+    // that stops answering leaves the socket ESTABLISHED, delivers nothing and
+    // reconnects nothing. Two such sockets kept this channel deaf for a day.
+    const options = channelOptions(deployment(), resolveAuthorization(deployment()))
+    expect(options.wsConfig?.pingTimeout).toBeGreaterThan(0)
+    // And the independent poller above the SDK is off by default too.
+    expect(options.keepalive?.enabled).toBe(true)
+  })
 })

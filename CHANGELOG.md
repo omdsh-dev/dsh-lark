@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A Feishu long connection that stops answering is rebuilt instead of going quiet. The transport ships exactly one detector for this and defaults it off: with no `wsConfig.pingTimeout` it waits for a socket-level error, and a peer that stops answering — a half-open socket, no FIN, no reset — produces none, so the bot receives nothing, reconnects nothing, and every health check still reports a live socket. Thirty seconds without an inbound frame now terminates the socket, which is the ordinary close → reconnect path this bridge already supervises. The SDK's app-level keepalive is switched on beside it, but it cannot replace the timeout: it keys off the reported connection state, which only changes once that same close path runs.
+
 ## 0.0.7 — 2026-08-19
 
 Thanks to @HarveyZed for `/session` (#9, the groundwork for `/sessions`),

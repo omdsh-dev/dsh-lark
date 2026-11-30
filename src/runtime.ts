@@ -27,6 +27,20 @@ export type ChannelConfig = ResolvedConfig & LarkCredentials
 const SLASH_COMMAND_API = '/open-apis/application/v7/app_slash_commands'
 
 /**
+ * Seconds after our own ping during which *any* inbound frame proves the
+ * connection alive.
+ *
+ * The SDK ships this detector switched off: without `pingTimeout` it waits for
+ * a socket-level error, and a peer that stops answering leaves the socket
+ * ESTABLISHED — reads as open, delivers nothing, reconnects nothing. Observed
+ * live: two such sockets held for a day while the bot ignored every message.
+ * The transport pings every server-provided interval (120s by default) and the
+ * gateway answers at once, so 30s clears a healthy round trip with room to
+ * spare.
+ */
+const PING_TIMEOUT_SEC = 30
+
+/**
  * The thinking-process endpoint: `POST` opens one, `PUT` appends events, and a
  * terminal `RUN_FINISHED` closes it without a further call.
  */
@@ -83,6 +97,19 @@ export function channelOptions(config: ChannelConfig, authorization: Authorizati
   // closing the window: the agent's own inbox already drains several queued
   // messages into a single turn.
   options.safety = { batch: { text: { delayMs: 0 }, media: { delayMs: 0 } } }
+  // Liveness, owned here rather than trusted to the socket layer. Two switches,
+  // because they cover different halves of the same silence:
+  //
+  //  1. `pingTimeout` makes the transport terminate a connection that stops
+  //     answering, which is what turns a silent death into the ordinary
+  //     close → reconnect path the bridge already supervises.
+  //  2. `keepalive` polls that path from outside on its own timer and forces a
+  //     rebuild when the transport still reports itself not connected.
+  //
+  // Neither is on by default in the SDK. Both were absent when a half-open
+  // socket held this channel deaf for a day without one log line.
+  options.wsConfig = { pingTimeout: PING_TIMEOUT_SEC }
+  options.keepalive = { enabled: true }
   if (config.domain !== undefined) options.domain = config.domain
   return options
 }
