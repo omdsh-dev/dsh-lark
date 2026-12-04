@@ -406,4 +406,14 @@ describe('transport options', () => {
     expect(narrowed.policy?.dmAllowlist).toEqual(['ou_ops'])
     expect(narrowed.policy?.groupAllowlist).toEqual(['oc_team'])
   })
+
+  it('gives outbound REST calls a deadline', () => {
+    // An unset timeout is not "the platform's default": it means no deadline,
+    // so one wedged connection keeps a send pending forever. Nothing rejects,
+    // so the failure is never reported and no fallback message is sent — the
+    // chat goes silent while the WebSocket keeps receiving.
+    const options = channelOptions(deployment(), resolveAuthorization(deployment()))
+    expect(options.httpTimeoutMs).toBeGreaterThan(0)
+    expect(options.httpTimeoutMs).toBeLessThanOrEqual(60_000)
+  })
 })

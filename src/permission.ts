@@ -24,14 +24,29 @@ import type { ConversationSubject } from './session.ts'
 /**
  * The `permissions` projection the host publishes for every session: which
  * preset is in force and which ones exist.
+ *
+ * Two shapes reach this code. A session that has been switched keeps a picker
+ * shape — `currentValue` plus the `options` list — while a session seeded at
+ * creation publishes only what is in force (`preset`, with the two knobs it
+ * resolves to). The seeded shape is the older one and carries no list at all,
+ * so a reader that insists on `options` shows an empty card on exactly the
+ * long-lived sessions a person is most likely to want to change.
  */
 export interface PermissionsProjection {
+  /** The preset in force, in the picker shape. */
   readonly currentValue?: unknown
+  /** The presets to offer, in the picker shape. */
   readonly options?: readonly {
     readonly value?: unknown
     readonly name?: unknown
     readonly description?: unknown
   }[]
+  /** The preset in force, in the seeded shape. */
+  readonly preset?: unknown
+  /** The sandbox knob that preset resolves to, in the seeded shape. */
+  readonly sandbox?: unknown
+  /** The approval knob that preset resolves to, in the seeded shape. */
+  readonly approval?: unknown
 }
 
 /**
@@ -154,6 +169,37 @@ function withSpec(option: PresetOption, presets: HostPermissionPresets | undefin
 }
 
 /**
+ * Every preset the deployment offers, as options a card can draw.
+ *
+ * The fallback for a session whose projection publishes only the preset in
+ * force: the table is the authority on what `/permission` accepts, so a card
+ * offering its names offers exactly what a switch would accept — a
+ * deployment's own presets included.
+ * @param presets - the deployment's preset table, when composed.
+ * @returns one option per name, or none when the table cannot be read.
+ */
+function tableOptions(presets: HostPermissionPresets | undefined): PresetOption[] {
+  if (presets === undefined) return []
+  return presets.names.map((name) => {
+    try {
+      const spec = presets.resolve(name)
+      const label = typeof spec.name === 'string' && spec.name !== '' ? spec.name : name
+      return {
+        value: name,
+        name: label,
+        ...typeof spec.description === 'string' && spec.description !== ''
+          ? { description: spec.description }
+          : {},
+      }
+    } catch {
+      // A name the table lists but cannot resolve names itself and explains
+      // nothing — still switchable, which is the point of offering it.
+      return { value: name, name }
+    }
+  })
+}
+
+/**
  * Whether one preset both removes the sandbox and stops the asking — the two
  * things this channel's loudest copy promises, and the pair a button that
  * offers to "stop asking" must actually deliver.
@@ -226,6 +272,10 @@ export function readPresets(
   if (projections === undefined || agent === undefined) return { available: [] }
   let value: PermissionsProjection | undefined
   try {
+    // `snapshot` hands back the projection's STATE, not its `wire.view`: the
+    // host registers `permissions` with a view of `{ currentValue }` but a
+    // state of `{ preset, sandbox, approval, seeded }`, and a reader that knew
+    // only the picker shape saw neither the name nor any option.
     value = projections.snapshot(agent.session).values.permissions as PermissionsProjection | undefined
   } catch {
     // A projection that cannot be read leaves the card with nothing to claim,
@@ -233,12 +283,52 @@ export function readPresets(
     return { available: [] }
   }
   if (value === undefined) return { available: [] }
-  const current = typeof value.currentValue === 'string' ? value.currentValue : undefined
-  const available = (value.options ?? [])
+  const published = (value.options ?? [])
     .map(option => readOption(option))
     .filter((option): option is PresetOption => option !== undefined)
+  const named = [value.currentValue, value.preset]
+    .find((candidate): candidate is string => typeof candidate === 'string' && candidate !== '')
+  // A state whose `preset` is null is one no preset was ever named for: the two
+  // knobs are the real answer, and the name for them is whichever table entry
+  // pairs those exact knobs. That is the same match the host itself makes when
+  // it reports a preset, done here because the card has to print something.
+  const current = named ?? derivePreset(value.sandbox, value.approval, presets)
+  // A session seeded at creation publishes no list at all, only what is in
+  // force. The list is then the deployment's own table: every name
+  // `/permission` accepts, which is exactly what the card is allowed to offer.
+  // Reading it from the table rather than inventing a set keeps a deployment's
+  // own presets switchable.
+  const available = (published.length > 0 ? published : tableOptions(presets))
     .map(option => withSpec(option, presets))
-  return { ...current === undefined || current === '' ? {} : { current }, available }
+  return { ...current === undefined ? {} : { current }, available }
+}
+
+/**
+ * The table entry whose knobs are exactly these two, when one matches.
+ *
+ * Both must be known: a null knob means the log never set it and the
+ * composition default applies, which this cannot see — and naming a preset off
+ * half the evidence would put a confident, wrong name in front of the reader.
+ * @param sandbox - the sandbox knob as the state carries it.
+ * @param approval - the approval knob as the state carries it.
+ * @param presets - the deployment's preset table, when composed.
+ * @returns the matching preset name, or undefined when none matches.
+ */
+function derivePreset(
+  sandbox: unknown,
+  approval: unknown,
+  presets: HostPermissionPresets | undefined,
+): string | undefined {
+  if (presets === undefined) return undefined
+  if (typeof sandbox !== 'string' || typeof approval !== 'string') return undefined
+  return presets.names.find((name) => {
+    try {
+      const spec = presets.resolve(name)
+      return spec.sandbox === sandbox && spec.approval === approval
+    } catch {
+      return false
+    }
+  })
 }
 
 /**
@@ -257,7 +347,10 @@ export async function switchPreset(
 ): Promise<{ readonly ok: boolean; readonly detail?: string }> {
   if (commands === undefined) return { ok: false, detail: 'no command runtime is composed' }
   const execution = await commands
-    .execute(agent, `/${PERMISSION_COMMAND} ${preset}`, signal)
+    // The empty array is `submittedAttachments`, holding the signal's slot: a
+    // permission switch carries no images or files, and the host reads the
+    // fourth argument as the signal without a guard.
+    .execute(agent, `/${PERMISSION_COMMAND} ${preset}`, [], signal)
     .catch((error: unknown) => {
       // A cancelled command is not a failed one, and flattening the two here
       // is invisible from the outside: the caller would see an ordinary

@@ -33,6 +33,20 @@ const SLASH_COMMAND_API = '/open-apis/application/v7/app_slash_commands'
 const COT_API = '/open-apis/im/v1/message_cot'
 
 /**
+ * Per-request timeout for outbound REST calls, in milliseconds.
+ *
+ * Without one, the SDK leaves the shared HTTP instance at no timeout at all —
+ * its own option docs say a hung Feishu API then blocks the bot indefinitely.
+ * The failure that costs most is not a slow request but a wedged one: a stalled
+ * connection keeps the send pending forever, so no rejection ever reaches
+ * `reportSendFailure`, no fallback message is sent, and the bot goes silent
+ * while its WebSocket keeps receiving. That is indistinguishable from a dead
+ * channel until the process restarts, so the transport gets a deadline and
+ * turns a hang into a reportable failure.
+ */
+const REST_TIMEOUT_MS = 30_000
+
+/**
  * Narrow a resolved configuration to one carrying live credentials.
  * @param config - resolved plugin configuration.
  * @returns whether both credential fields are non-empty strings.
@@ -73,6 +87,10 @@ export function channelOptions(config: ChannelConfig, authorization: Authorizati
     policy,
     source: 'dsh-lark-channel',
     respectProxyEnv: true,
+    // Turns a wedged outbound call into a rejection the bridge can report,
+    // instead of a pending promise that silently swallows the whole chat's
+    // output for the rest of the process's life.
+    httpTimeoutMs: REST_TIMEOUT_MS,
   }
   // The transport batches by CHAT: messages arriving within its window are
   // merged into one, `{...last, content: joined}` — the LAST sender's name on
@@ -228,11 +246,53 @@ export function apply(ctx: Context, config: Config): void {
     const settings = ctx.get('settings') as HostSettings | undefined
     if (settings !== undefined) {
       try {
-        const scope = settings.register(identity.settingsNamespace, Config, { base: config })
-        resolved = resolveConfig(scope.get() as Config)
-        persistState = async (patch) => {
-          await scope.update(patch)
-          return true
+        // Two settings APIs exist across the DSH versions this plugin supports:
+        //
+        //   * <= 0.1.6 exposes `register(ns, schema, { base })`, which owns the
+        //     store and returns a scope whose `get()` is the resolved value and
+        //     whose `update(patch)` deep-merges one patch into it.
+        //   * >= 0.1.7 deleted `register`. Settings became schema-driven and
+        //     the plugin instance's own Config IS the live value (Cordis assigns
+        //     it from the resolved config and updates its volatile fields in
+        //     place), so a write is `settings.update(ns, patch)` addressed by
+        //     namespace instead of through a scope object.
+        //
+        // Capability detection, not a version string: a missing `register` is
+        // what the newer seam looks like from here. Falling through to the old
+        // branch on a newer host would throw into the catch below and leave
+        // `persistState` answering false for the whole process — which is
+        // exactly the failure this branch exists to fix: picks, epochs, model
+        // and workspace switches all become memory-only, so a restart silently
+        // sends every conversation back to its derived session.
+        const legacyRegister = (settings as Partial<HostSettings>).register
+        if (typeof legacyRegister === 'function') {
+          const scope = legacyRegister.call(settings, identity.settingsNamespace, Config, { base: config })
+          resolved = resolveConfig(scope.get() as Config)
+          persistState = async (patch) => {
+            await scope.update(patch)
+            return true
+          }
+        } else if (typeof settings.update === 'function') {
+          // Captured, not re-read per call: the capability was just proved, and
+          // a narrowing that survives into the closure is what keeps the write
+          // honest under `strict` without a bang.
+          const write = settings.update.bind(settings)
+          const namespace = identity.settingsNamespace
+          // Resolved value, not the entry config: the user section may already
+          // carry credentials or a `/cd` from a previous boot.
+          const read = (settings as { describe?: () => readonly { ns: string; value?: unknown }[] }).describe
+          if (typeof read === 'function') {
+            const row = read.call(settings).find(candidate => candidate.ns === namespace) as
+              | { value?: unknown }
+              | undefined
+            if (row?.value !== undefined) resolved = resolveConfig(row.value as Config)
+          }
+          persistState = async (patch) => {
+            await write(namespace, patch)
+            return true
+          }
+        } else {
+          throw new Error('the composed settings service exposes neither register() nor update()')
         }
         // Onboarding hands the secret to the credentials seam and records only
         // the reference, so the settings document never learns it.

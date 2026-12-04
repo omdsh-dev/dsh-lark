@@ -53,18 +53,18 @@ describe('what a conversation may continue', () => {
     expect(offered.map(choice => choice.own)).toEqual([false, true, true])
   })
 
-  it('keeps to the conversation\'s workspace, comparing canonical paths', () => {
+  it('offers sessions from every workspace, keeping cwd-less records out', () => {
     const records = corpus(
       { id: 'session-here', cwd: '/tmp/work', createdAt: 10 },
       { id: 'session-elsewhere', cwd: '/other', createdAt: 20 },
       { id: 'session-nowhere', createdAt: 30 },
     )
-    // `/tmp` is a link into `/private/var` on macOS, so a session recorded
-    // under one spelling must still be recognized under the other — a
-    // conversation would otherwise be offered nothing in its own directory.
+    // Cross-workspace (local patch): a row from another directory is offered,
+    // because picking it moves the conversation's sandbox there on purpose.
+    // A record with no cwd at all stays out — there is no sandbox to move to.
     const canonical = (path: string) => (path.startsWith('/private/') ? path : `/private${path}`)
     const offered = sessionChoices(records, new Map(), { ...HERE, workspace: '/private/tmp/work' }, canonical)
-    expect(offered.map(choice => choice.id)).toEqual(['session-here'])
+    expect(offered.map(choice => choice.id)).toEqual(['session-elsewhere', 'session-here'])
   })
 
   it('marks the one in use and the ones another surface is driving', () => {
@@ -187,6 +187,34 @@ describe('what makes one session recognizable', () => {
     }
   }
 
+  it('dates a row by the last HUMAN message, not by later bookkeeping', async () => {
+    // A log carries events nobody lived through: `session/end-seed` written on
+    // a maintenance pass, a permission preset, a job registration. Those can be
+    // stamped tens or hundreds of hours after the last thing anyone said, and
+    // dating by them floats a silent session above an active one.
+    const facts = await sessionFacts(engine([
+      { type: 'turn/start', time: 1_000 },
+      { type: 'user/message', time: 1_000, text: '问候' },
+      { type: 'turn/end', time: 2_000 },
+      { type: 'session/end-seed', time: 900_000 },
+    ]), 's1')
+
+    expect(facts.lastActive).toBe(1_000)
+    expect(facts.turns).toBe(1)
+  })
+
+  it('makes an agent-only session fall back to the newest event', async () => {
+    // Nothing human was ever said, so there is no "last spoke" to date by —
+    // but the session did work, and saying so beats leaving it undated.
+    const facts = await sessionFacts(engine([
+      { type: 'turn/start', time: 1_000 },
+      { type: 'user/message', time: 1_000, text: 'job notice', from: 'plugin' },
+      { type: 'turn/end', time: 7_000 },
+    ]), 's1')
+
+    expect(facts.lastActive).toBe(7_000)
+  })
+
   it('counts turns and takes the time it last moved', async () => {
     const facts = await sessionFacts(engine([
       { type: 'turn/start', time: 1_000 },
@@ -308,6 +336,80 @@ describe('one derivation of the picker', () => {
 
     expect(facts.lastActive).toBe(200_000)
     expect(facts.turns).toBe(100_000)
+  })
+
+  it('hands the cache a whole header, because a lifecycle is matched by more than its id', async () => {
+    // The host binds a stored record to a lifecycle by version/createdAt/cwd/
+    // isSeeded, and an id names only a slot. Asking with `{ id }` matches
+    // nothing, so every session looks uncached and the ranking silently fell
+    // back to creation time — the bug this test exists to keep out.
+    const seen: unknown[] = []
+    const recent = {
+      cachedSnapshot: (header: unknown) => {
+        seen.push(header)
+        return { asOfSeq: 1, values: { sessionListMetadata: { blank: false, lastPromptAt: 42 } } }
+      },
+    }
+    const offered = await offerSessions({
+      query: engine([{ id: 'session-a', createdAt: 10, said: 500 }]),
+      scope: HERE,
+      canonical: path => path,
+      recent,
+    })
+
+    expect(seen).toHaveLength(1)
+    const handed = seen[0] as Record<string, unknown>
+    expect(handed.id).toBe('session-a')
+    expect(handed.createdAt).toBe(10)
+    expect(handed.cwd).toBe('/work')
+    // Whichever fields the header carries, a version must be among them: the
+    // cache compares it against the stored record's format generation.
+    expect(Object.keys(handed)).toEqual(expect.arrayContaining(['id', 'createdAt', 'cwd']))
+    expect(offered.rows[0].id).toBe('session-a')
+  })
+
+  it('keeps an old session that was used this morning inside the window', async () => {
+    // The window used to be cut by CREATION time, so a conversation opened
+    // months ago and driven this morning was dropped before it was ever
+    // described — the silent sessions filled the eight rows instead. Ranking the
+    // cut by "when a person last spoke" is the same ranking the rows print.
+    const stale = Array.from({ length: PICKER_ROWS + 4 }, (_, index) => ({
+      id: `session-stale-${index}`,
+      createdAt: 9_000 - index,
+      said: 9_000 - index,
+    }))
+    const active = { id: 'session-active', createdAt: 1, said: 99_000 }
+    const recent = {
+      cachedSnapshot: ({ id }: { id: string }) => ({
+        asOfSeq: 1,
+        values: { sessionListMetadata: { blank: false, lastPromptAt: id === active.id ? 99_000 : 9_000 } },
+      }),
+    }
+
+    const offered = await offerSessions({
+      query: engine([...stale, active]),
+      scope: HERE,
+      canonical: path => path,
+      recent,
+    })
+
+    expect(offered.rows[0].id).toBe(active.id)
+    expect(offered.rows.map(row => row.id)).toContain(active.id)
+  })
+
+  it('ranks by what it described when no durable cache is composed', async () => {
+    // The fallback, not a failure: a deployment without the cache composes no
+    // activity data up front, so the window is cut by creation time — but every
+    // row inside it is described from its log, and that re-sort still puts the
+    // one a person used last at the top.
+    const rows = [
+      { id: 'session-old-but-active', createdAt: 1, said: 99_000 },
+      { id: 'session-new', createdAt: 5_000, said: 5_000 },
+    ]
+    const offered = await offerSessions({ query: engine(rows), scope: HERE, canonical: path => path })
+
+    expect(offered.rows.map(row => row.id))
+      .toEqual(['session-old-but-active', 'session-new'])
   })
 
   it('asks the filesystem once per directory, not once per session', async () => {

@@ -737,6 +737,8 @@ export async function mountChannel(
     planMode?: object
     /** The `sessionProjections` registry the preset and meter reads go through. */
     sessionProjections?: object
+    /** The durable projection cache `/status` reads when no agent is live. */
+    sessionProjectionCache?: object
     /** The `permissionPresets` table a preset switch is classified against. */
     permissionPresets?: object
     /** The `sessionQuery` engine the session picker lists through. */
@@ -776,6 +778,7 @@ export async function mountChannel(
   if (services.llm !== undefined) ctx.provide('llm', services.llm)
   if (services.planMode !== undefined) ctx.provide('planMode', services.planMode)
   if (services.sessionProjections !== undefined) ctx.provide('sessionProjections', services.sessionProjections)
+  if (services.sessionProjectionCache !== undefined) ctx.provide('sessionProjectionCache', services.sessionProjectionCache)
   if (services.permissionPresets !== undefined) ctx.provide('permissionPresets', services.permissionPresets)
   if (services.sessionQuery !== undefined) ctx.provide('sessionQuery', services.sessionQuery)
   if (services.credentials !== undefined) ctx.provide('credentials', services.credentials)

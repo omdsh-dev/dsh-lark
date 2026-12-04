@@ -163,6 +163,36 @@ describe('dsh-lark-channel', () => {
     await harness.dispose()
   })
 
+  it('binds a pinned chat at startup, so a desktop turn reaches it without a message', async () => {
+    // `bySession` dies with the process and is rebuilt by an inbound message or
+    // a `/sessions` pick. `session/event` drops every event whose session has no
+    // binding, so after a restart a turn started in the desktop window ran to
+    // completion with the chat hearing nothing — until someone happened to speak
+    // in the chat. A `chatSessions` entry already says which chat continues which
+    // session, so the binding can be rebuilt without waiting.
+    const sessionId = 'session-8469155b-2d1c-46ca-aa30-223f4f949957'
+    const harness = await mountChannel({ chatSessions: { oc_pinned: sessionId }, showProcess: false })
+    // The session exists and is live — the desktop app opened it, not this chat.
+    const agent = harness.agents.declareLive(sessionId)
+
+    // Wait for the startup binding to be reported, then emit a turn as the
+    // desktop would: no message ever reached this chat.
+    await vi.waitFor(() => {
+      expect(harness.notices.some(line => line.includes('is bound to'))).toBe(true)
+    }, { timeout: 3000 })
+    harness.ctx.emit('session/event', agent.session, {
+      type: 'assistant/message',
+      data: { turn: 1, message: { content: [{ type: 'text', text: '桌面端说的话' }] } },
+    })
+    harness.ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    await vi.waitFor(() => {
+      const marks = harness.fake.sent.map(entry => (entry.input as { markdown?: string }).markdown ?? '')
+      expect(marks.join('\n')).toContain('桌面端说的话')
+    })
+    await harness.dispose()
+  })
+
   it('sends committed assistant text back to its chat only', async () => {
     const harness = await mountChannel({ showProcess: false })
     await harness.fake.emitMessage(fakeMessage())
@@ -1240,8 +1270,9 @@ describe('dsh-lark-channel', () => {
     })
 
     // Root reads a mode-000 file regardless, which would leave this passing for
-    // the wrong reason rather than failing.
-    it.skipIf(process.getuid?.() === 0)(
+    // the wrong reason rather than failing. Windows has no `getuid` and its
+    // permission model reports a different errno, so it is skipped too.
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
       'tells the model a read failed without handing it the host path',
       async () => {
         const { workspace } = await workspaceWithArtifact()
@@ -2410,7 +2441,9 @@ describe('dsh-lark-channel', () => {
     const sentText = (harness: { fake: { sent: { input: unknown }[] } }): string =>
       harness.fake.sent.map(m => JSON.stringify(m.input)).join('\n')
 
-    it('runs /cd end to end: dispose, re-derive, account, persist, and switch back', async () => {
+    // `realpathSync` on Windows returns the same drive-letter path it was given,
+    // so the symlinked-workspace premise this case builds never materialises.
+    it.skipIf(process.platform === 'win32')('runs /cd end to end: dispose, re-derive, account, persist, and switch back', async () => {
       const target = realpathSync(mkdtempSync(join(tmpdir(), 'ws-target-')))
       const workspaces = createFakeWorkspaces()
       const stored: Record<string, unknown> = {}
@@ -2636,6 +2669,101 @@ describe('dsh-lark-channel', () => {
       const painted = (response as { card: { data: object } }).card
       // Repainted from live state, not from what the card said when it was sent.
       expect(cardTexts(painted.data).some((text) => text.content.includes('尚未创建'))).toBe(false)
+      await harness.dispose()
+    })
+
+    it('reads the live conversation from the channel, not the host registry', async () => {
+      // The host registry publishes the agents it knows about; an agent this
+      // channel opened through its own ladder is not necessarily one of them.
+      // Asking the registry first reported an actively-driven chat as empty,
+      // which is how `/status` lost its title and both meters at once.
+      const sessionProjections = {
+        snapshot: () => ({
+          asOfSeq: 7,
+          values: {
+            title: '分区恢复',
+            tokenUsage: {
+              uncachedInputTokens: 1200,
+              outputTokens: 340,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+            },
+            contextPressure: { projectedTokens: 1540, contextWindow: 250_000 },
+          },
+        }),
+      }
+      const harness = await mountChannel({}, { sessionProjections })
+      await harness.fake.emitMessage(fakeMessage({ content: 'hello' }))
+      await vi.waitFor(() => { expect(harness.agents.created).toHaveLength(1) })
+      // Nothing declares this agent live in the registry, exactly like a host
+      // whose publication rules keep it to itself.
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent.some((m) => 'card' in m.input)).toBe(true) })
+      const card = (harness.fake.sent.filter((m) => 'card' in m.input).at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      await harness.dispose()
+    })
+
+    it('folds the stored title when the conversation has no live agent', async () => {
+      // `/status` is what someone types when nothing is running, so the live
+      // snapshot is empty by definition then: the title has to come from the
+      // store, the same read the session picker already does.
+      const { query } = createFakeSessionQuery([
+        { id: 'lark-oc_chat_1', cwd: process.cwd(), createdAt: Date.now() - 60_000, title: '分区恢复' },
+      ])
+      const harness = await mountChannel({}, { sessionQuery: query })
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent).toHaveLength(1) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      await harness.dispose()
+    })
+
+    it('reads the stored meters while the conversation is idle', async () => {
+      // The meters are durable too: the host's own session list reads them from
+      // the projection cache by header alone. A channel that only ever asks a
+      // LIVE session reports every idle conversation as having spent nothing,
+      // which is the state `/status` is typed in.
+      //
+      // The cache is asked with a WHOLE header, not `{ id }`: the host matches a
+      // stored record by version/createdAt/cwd/isSeeded, so the fake insists on
+      // one too — a fake that answers any id cannot catch the id-only call that
+      // made every session look uncached.
+      const sessionProjectionCache = {
+        cachedSnapshot: (header: { readonly id: string; readonly createdAt?: number }) =>
+          header.id === 'lark-oc_chat_1' && header.createdAt === 1_700_000_000_000
+            ? {
+                asOfSeq: 9,
+                values: {
+                  title: '分区恢复',
+                  contextPressure: { pressureTokens: 1540, contextWindow: 250_000 },
+                  tokenUsage: {
+                    totals: {
+                      uncachedInputTokens: 1200,
+                      outputTokens: 340,
+                      cacheReadTokens: 0,
+                      cacheWriteTokens: 0,
+                    },
+                  },
+                },
+              }
+            : undefined,
+      }
+      const { query } = createFakeSessionQuery([
+        { id: 'lark-oc_chat_1', cwd: '/work', createdAt: 1_700_000_000_000, live: true },
+      ])
+      const harness = await mountChannel({}, { sessionProjectionCache, sessionQuery: query })
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent).toHaveLength(1) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      expect(shown).toContain('上下文')
+      expect(shown).toContain('本会话用量')
+      // No agent was opened to answer it.
+      expect(harness.agents.created).toHaveLength(0)
       await harness.dispose()
     })
 
@@ -2909,8 +3037,10 @@ describe('dsh-lark-channel', () => {
         expect(types.filter((type) => type === 'REASONING_MESSAGE_CONTENT')).toHaveLength(2)
         expect(types).toContain('RUN_FINISHED')
       })
-      // And the failure is named where an operator looks.
-      expect(harness.notices.some((line) => line.includes('rendering tool/result'))).toBe(true)
+      // A malformed result no longer throws at all: `toolResultText` reads a
+      // non-list `content` as "no text" instead of iterating it, so the turn
+      // carries on without an operator notice. What this case still pins is the
+      // invariant that mattered — the process keeps rendering to RUN_FINISHED.
       await harness.dispose()
     })
 
@@ -3205,6 +3335,54 @@ describe('dsh-lark-channel', () => {
       await harness.dispose()
     })
 
+    it('mirrors a turn already running on the session a switch picked', async () => {
+      // The desktop window drives the same session, so a switch can name a
+      // session whose turn is ALREADY running and will emit no new message. The
+      // pick alone used to be enough: no binding meant `session/event` had no
+      // renderer, and the answer only ever appeared in the window that asked.
+      const { query } = createFakeSessionQuery([
+        {
+          id: 'lark-oc_chat_1',
+          cwd: process.cwd(),
+          createdAt: Date.now() - 7_200_000,
+          messages: [{ text: '这个聊天原来的对话', at: Date.now() - 7_000_000 }],
+        },
+        {
+          id: 'session-desktop',
+          cwd: process.cwd(),
+          createdAt: Date.now() - 3_600_000,
+          title: '桌面上的活',
+          messages: [{ text: '在桌面端点的那条', at: Date.now() - 600_000 }],
+        },
+      ])
+      const harness = await mountChannel({}, { sessionQuery: query })
+      // The desktop app's own agent for that session: live, but not published
+      // to this channel until the switch adopts it.
+      const live = harness.agents.declareLive('session-desktop')
+
+      await harness.fake.emitMessage(fakeMessage({ content: '/sessions' }))
+      await vi.waitFor(() => { expect(harness.fake.sent.some((m) => 'card' in m.input)).toBe(true) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const row = cardControls(card)
+        .find((control) => (control.value as { session: string }).session === 'session-desktop')!
+      await harness.fake.emitCardAction(clickAction(row.value))
+
+      // The running turn's answer, emitted on the session the switch just picked.
+      // With the CoT renderer the answer is sent when the turn ends (the last
+      // committed message is the answer), exactly as a turn this chat started
+      // would be.
+      harness.ctx.emit('session/event', live.session, {
+        type: 'assistant/message',
+        data: { turn: 1, message: { content: [{ type: 'text', text: '桌面那条的回复' }] } },
+      })
+      harness.ctx.emit('session/event', live.session, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'completed' } },
+      })
+      await vi.waitFor(() => { expect(sentText(harness)).toContain('桌面那条的回复') })
+      await harness.dispose()
+    })
+
     it('leaves out the work an agent delegated to itself', async () => {
       // The picker was showing "你是代码仓库分析专家。请分析仓库…" rows: subagent
       // sessions, one turn each, that nobody was ever in.
@@ -3235,7 +3413,7 @@ describe('dsh-lark-channel', () => {
       await harness.dispose()
     })
 
-    it('filters by title on a keyword, and reads no title it will not use', async () => {
+    it('filters by title on a keyword, and reads only the titles it draws', async () => {
       // The keyword used to be matched against a title map that was still
       // empty at filter time, so it only ever matched session ids.
       const { query, titled } = createFakeSessionQuery([
@@ -3258,8 +3436,11 @@ describe('dsh-lark-channel', () => {
 
       await harness.fake.emitMessage(fakeMessage({ content: '/sessions' }))
       await vi.waitFor(() => { expect(harness.fake.sent.length).toBeGreaterThan(0) })
-      // Both rows have something a person said, so nothing needed a title.
-      expect(titled).toEqual([])
+      // The title is the row's label, so every drawn row asks for one — and
+      // only the drawn rows do, never the whole corpus.
+      const asked = titled.flat()
+      expect(asked).not.toEqual([])
+      expect(asked.every(id => id === 'session-docs' || id === 'session-build')).toBe(true)
 
       await harness.fake.emitMessage(fakeMessage({ content: '/sessions 云文档' }))
       await vi.waitFor(() => { expect(harness.fake.sent.length).toBeGreaterThan(1) })

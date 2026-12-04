@@ -150,6 +150,12 @@ export interface HostSessionQuery {
   /** The complete logical corpus, newest first. */
   listSessions(signal?: AbortSignal): Promise<readonly HostSessionRecord[]>
   /**
+   * The desktop host (dsh >= 0.2.1-rc.5) renames the corpus listing to
+   * `filterSessions(filters)`; declared here so the session picker can fall
+   * back to it when `listSessions` is absent. Filters are host-defined.
+   */
+  filterSessions?(filters?: unknown): Promise<readonly HostSessionRecord[]>
+  /**
    * Lightweight records for one session's events — no text, so counting what a
    * conversation contains and asking when it last moved costs no payload.
    */
@@ -201,6 +207,15 @@ export interface HostAgent {
    * the session log, and the log takes one writer.
    */
   runMaintenance?<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T>
+  /**
+   * The agent's own scoped Cordis context, when the host exposes one.
+   *
+   * A listener that must receive a `scopeTarget(agent, agent)` dispatch has to
+   * be registered under this context: one registered on the bridge's own
+   * context is filtered out of that dispatch. Optional because the contract
+   * reaches this plugin as an object rather than a dependency range.
+   */
+  readonly ctx?: Context
 }
 
 /** An owned agent plus its teardown capability, from `agents.create()`. */
@@ -320,8 +335,26 @@ export interface HostCommands {
    * Run one complete slash-command line. Resolves `undefined` when the syntax
    * or the name does not resolve, which is what distinguishes an unknown
    * command from one that ran and failed.
+   *
+   * The THIRD argument is the submission's attachments, not the signal: the
+   * host signs this `execute(agent, line, submittedAttachments, signal)`, and it
+   * dereferences the fourth unconditionally (`signal.aborted`). A caller that
+   * passed the signal third left the real one `undefined` and the command threw
+   * "Cannot read properties of undefined (reading 'aborted')" before running —
+   * a failed switch with no host message behind it.
+   * @param agent - the agent to run through; commands append to its log.
+   * @param line - the complete line, slash included.
+   * @param submittedAttachments - images and staged file receipts, in order;
+   * empty for a plain invocation. This channel never submits any.
+   * @param signal - cancellation for the caller's wait.
+   * @returns the settled execution, or undefined when nothing resolved.
    */
-  execute(agent: HostAgent, line: string, signal: AbortSignal): Promise<HostCommandExecution | undefined>
+  execute(
+    agent: HostAgent,
+    line: string,
+    submittedAttachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<HostCommandExecution | undefined>
 }
 
 /** The `systemPrompt` assembler, as this plugin's per-agent composition uses it. */
@@ -441,8 +474,27 @@ export interface HostSettings {
   /**
    * Register a namespace schema; the registration is an effect on the calling
    * fiber. Duplicate namespaces and stored sections the schema rejects fail loud.
+   *
+   * Present through DSH 0.1.6 and gone from 0.1.7 onward, where the seam became
+   * schema-driven and a write addresses the namespace directly through
+   * {@link update}. Callers detect the seam by capability, never by version.
    */
-  register(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  register?(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  /**
+   * Deep-merge one patch into a namespace's user section and persist it
+   * (0.1.7+). The namespace's owning plugin entry must declare the patched
+   * fields as volatile in its own Config schema, which is what makes this the
+   * write half of {@link HostSettingsScope.update} without a scope object.
+   * @param ns - the plugin entry id that owns the section.
+   * @param patch - fields to merge into the stored section.
+   * @returns resolution after durability.
+   */
+  update?(ns: string, patch: object): Promise<unknown>
+  /**
+   * Every form-bearing namespace (0.1.7+), used to read back what a previous
+   * boot stored. Rows carry the namespace and its resolved values.
+   */
+  describe?(): readonly { ns: string; value?: unknown }[]
 }
 
 /**
@@ -644,14 +696,22 @@ export function isToolResultEvent(
 
 /**
  * The call one result answers, and the text it produced.
+ *
+ * Two shapes reach this function. The ACP one nests the payload — a block that
+ * carries its own `content` array of inner blocks — while a host that records
+ * the block directly puts the text on the block itself. Reading only the first
+ * shape yields an empty string for the second, which is how tool results came
+ * out as empty code blocks in the process card.
  * @param data - the completed result payload.
  * @returns the call id and its joined text output.
  */
 export function toolResultText(data: ToolResultData): { callId: string | undefined; text: string } {
   const block = data.message.content[0]
-  const text = (block?.content ?? [])
-    .filter(inner => inner.type === 'text' && inner.text !== undefined)
-    .map(inner => inner.text)
+  const nested = block?.content
+  const blocks = Array.isArray(nested) ? nested : block === undefined ? [] : [block]
+  const text = blocks
+    .filter(inner => inner?.type === 'text' && typeof inner.text === 'string')
+    .map(inner => inner.text as string)
     .join('')
   return { callId: block?.toolCallId ?? data.message.source?.callId, text }
 }
@@ -731,5 +791,61 @@ declare module '@deepseek-ai/cordis' {
       request: HostApprovalRequest,
       next: () => Promise<HostApprovalOutcome>,
     ): Promise<HostApprovalOutcome>
+    /**
+     * One agent was published — created here, resumed from a stored session, or
+     * by another surface entirely.
+     *
+     * The host documents `agent.ctx` as available "in an `agent/created`
+     * listener", and it is the only announcement an adopted agent gets.
+     */
+    'agent/created'(payload: {
+      readonly agent: HostAgent
+      /** That agent's own scoped context, when the host passes it here. */
+      readonly agentCtx?: Context
+      /** Why the lifecycle began; `startup` is a seeded create, `resume` a load. */
+      readonly source?: string
+    }): void
+    /**
+     * The question `ask_user_question` asks, offered to every answerer in turn.
+     *
+     * The host's own tool dispatches this waterfall: the first answerer that
+     * answers settles the tool call. The desktop client answers it by forwarding
+     * the request over `$events`, so a listener on this event sees the question
+     * the desktop is about to answer — provided it is registered with
+     * `{ prepend: true }`, because that forwarder otherwise sits ahead of it and
+     * holds the chain until the desktop answers.
+     *
+     * `next()` runs the remaining answerers, which is what keeps the desktop's
+     * own card alive; a listener that returns its own answer instead pre-empts
+     * it. `bridge.ts` races the two so either surface may answer.
+     */
+    'user-questions/request'(
+      request: HostQuestionRequest,
+      next: () => Promise<HostQuestionAnswer>,
+    ): Promise<HostQuestionAnswer>
   }
+}
+
+/** One question as the host's `ask_user_question` publishes it to answerers. */
+export interface HostQuestionRequest {
+  /** The live agent that asked; absent when nothing owns the question. */
+  readonly agent?: HostAgent
+  /** Withdrawal; a late answer to an aborted request is discarded. */
+  readonly signal?: AbortSignal
+  readonly questions: readonly {
+    readonly id: string
+    readonly question: string
+    readonly header?: string | undefined
+    readonly options?: readonly { readonly label: string; readonly description?: string | undefined }[] | undefined
+    readonly multiSelect?: boolean | undefined
+  }[]
+}
+
+/** The answer batch the seam accepts: one item per question, each naming its id. */
+export interface HostQuestionAnswer {
+  readonly answers: readonly {
+    readonly id: string
+    readonly selected: readonly string[]
+    readonly custom?: string | undefined
+  }[]
 }

@@ -38,6 +38,8 @@ import type {
   HostAgentRegistry,
   HostApprovalOutcome,
   HostApprovalRequest,
+  HostQuestionAnswer,
+  HostQuestionRequest,
   HostDefaultModel,
   HostLlm,
   HostLoader,
@@ -67,11 +69,12 @@ import { CD_COMMAND, ChatWorkspaces, runWorkspaceCommand, WS_COMMAND } from './w
 import {
   ChatSessionPicks,
   offerSessions,
+  readTitles,
   sessionActionValue,
   SESSIONS_ACTION,
   SESSIONS_COMMAND,
 } from './sessions.ts'
-import type { OfferedSessions, SessionActionValue } from './sessions.ts'
+import type { OfferedSessions, SessionActionValue, SessionRecently } from './sessions.ts'
 import { ChatEpochs, NEW_COMMAND, runNewCommand } from './epoch.ts'
 import {
   ChatModels,
@@ -83,7 +86,7 @@ import {
   runModelCommand,
 } from './model.ts'
 import type { CatalogEntry, ModelActionValue } from './model.ts'
-import { readMeters, renderStatusCard, STATUS_COMMAND, statusActionValue } from './status.ts'
+import { metersFromValues, readMeters, renderStatusCard, STATUS_COMMAND, statusActionValue } from './status.ts'
 import type { StatusFields } from './status.ts'
 import { ChatQuestions, QUESTION_TIMEOUT_MS, questionActionValue, shadowQuestionTool } from './questions.ts'
 import { PLAN_TOOL, planReviewQuestion, shadowPlanTool } from './plan.ts'
@@ -225,6 +228,36 @@ interface DurableAgentRegistry extends HostAgentRegistry {
     readonly agentOptions?: HostAgentOptions
     readonly setup?: (agentCtx: Context) => Promise<void>
   }): Promise<HostAgentHandle>
+}
+
+/**
+ * The durable projection cache, as `/status` needs it.
+ *
+ * The host's own session list reads this by header alone — no agent, no fold, no
+ * log read — which is exactly the shape of "what is this conversation, right
+ * now, while nothing is running". Narrowed here the way every other host service
+ * this bridge consumes is.
+ */
+interface DurableProjectionCache {
+  /**
+   * The last folded values stored for one session.
+   *
+   * `header` must be the session's whole header: the host matches a stored
+   * record by `version`, `createdAt`, `cwd` and `isSeeded`, and an id names only
+   * a slot. Passing `{ id }` matches nothing and returns undefined for every
+   * session, which reads as "nothing cached" rather than as an error.
+   * @param header - the session's real header.
+   * @returns the stored snapshot, or undefined when nothing was cached.
+   */
+  cachedSnapshot(header: {
+    readonly id: string
+    readonly version?: number
+    readonly createdAt?: number
+    readonly cwd?: string
+    readonly isSeeded?: boolean
+  }):
+    | { readonly asOfSeq: number; readonly values: Record<string, unknown> }
+    | undefined
 }
 
 /**
@@ -733,6 +766,14 @@ export function installBridge(
   const bySession = new Map<string, ChatBinding>()
   const pendingApprovals = new Map<string, PendingApproval>()
   /**
+   * The last thing a person said in each chat, for the `/status` readout.
+   *
+   * Memory only: this is a readability aid ("which conversation am I in?"),
+   * not a record. Nothing reads it back after a restart, and nothing outside
+   * `/status` may treat its absence as "nothing was said".
+   */
+  const lastSaidByChat = new Map<string, string>()
+  /**
    * Outbound file sends holding a buffer, per chat id — the group ones, which
    * are the sends that wait on a human while they hold it.
    *
@@ -1058,15 +1099,22 @@ export function installBridge(
     const presets = ctx.get('agentPresets') as HostAgentPresets | undefined
     const presetId = presets === undefined ? undefined : (await presets.resolve(config.preset)).id
     // A roster keeps every tool off the global layer, so its standing key is
-    // the view that can describe this agent's calls.
+    // the view that can describe this agent's calls. The desktop host's
+    // `agentPresets` (dsh >= 0.2.1-rc.5) no longer exposes `standingKeyFor`;
+    // treat it as absent (tool scope stays undefined, call presentation
+    // degrades) rather than failing agent composition.
     const toolScope = presets === undefined || presetId === undefined
       ? undefined
-      : await presets.standingKeyFor(presetId)
+      : await presets.standingKeyFor?.(presetId)
     return {
       ...presetId === undefined ? {} : { presetId },
       presentCall: createCallPresenter(ctx.get('tools') as HostTools | undefined, toolScope),
       setup: async (agentCtx: Context) => {
-        if (presets !== undefined && presetId !== undefined) await presets.mount(agentCtx, presetId)
+        // Guard the newer host's mount signature: if it is missing or
+        // incompatible, keep composing the agent without the preset mount.
+        if (presets !== undefined && presetId !== undefined && typeof presets.mount === 'function') {
+          await presets.mount(agentCtx, presetId)
+        }
         composeChatAgent(agentCtx, config, askQuestions, planReview, sendFilePorts, botSelf())
       },
     }
@@ -1212,6 +1260,37 @@ export function installBridge(
   }
 
   /**
+   * Point a conversation's output at the session a switch just picked.
+   *
+   * A switch only records the pick; the NEXT inbound message is what resolves it
+   * into an agent and a renderer. A turn already running on that session — one
+   * started from the desktop window, which drives the same session — is not that
+   * message, so without this its answer has no chat to reach and exists only in
+   * the window that asked for it. Attaching here is read-only: the turn keeps its
+   * writer, this channel only listens.
+   * @param subject - the conversation that just picked {@link sessionId}.
+   * @param sessionId - the session it now continues.
+   */
+  const mirrorSwitched = async (subject: ConversationSubject, sessionId: string): Promise<void> => {
+    if (bySession.has(sessionId) || bindings.has(sessionId)) return
+    const live = sessions.agentFor(sessionId)
+      ?? (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
+    // Nothing is running on it: the pick needs no renderer until the message
+    // that resolves it, and `bindingFor` builds one then.
+    if (live === undefined || unwound) return
+    const { presentCall } = await compositionFor(sessionId)
+    compositions.delete(sessionId)
+    // The conversation may have moved on while this composed, and a binding
+    // that landed meanwhile is already the chat's output — do not displace it.
+    if (unwound || bySession.has(sessionId)) return
+    bySession.set(sessionId, {
+      chatId: subject.chatId,
+      chatType: subject.chatType,
+      renderer: renderFor(subject.chatId, presentCall),
+    })
+  }
+
+  /**
    * The renderer one chat's output goes through.
    *
    * `cot` shows the process as the platform's own agent messages do — reasoning
@@ -1239,6 +1318,55 @@ export function installBridge(
       onFailure: reportSendFailure,
       answer: createMessageRenderer(port, chatId, reportSendFailure),
     })
+  }
+
+  /**
+   * Bind every pinned chat at startup, so a desktop turn reaches it too.
+   *
+   * `bySession` is filled by an inbound message or a `/sessions` pick, and it
+   * dies with the process. After a restart the channel therefore knows nothing
+   * about a chat until that chat speaks again — and `session/event` drops every
+   * event whose session has no binding, so a turn started in the desktop window
+   * ran to completion with the chat hearing nothing. `/status` and `/permission`
+   * read the same map, which is why those answered "no conversation" until a
+   * message rebuilt it.
+   *
+   * A `chatSessions` entry is the operator saying "this chat belongs to that
+   * session", which is exactly the fact a binding records. Rebuilding them at
+   * startup needs no guess: each key IS the chat id, and each value names the
+   * session it continues.
+   * @returns nothing; a chat that cannot be bound is reported and skipped.
+   */
+  const bindPinnedChats = async (): Promise<void> => {
+    const pinned = new Map<string, string>()
+    for (const chatId of Object.keys(config.chatSessions ?? {})) {
+      const sessionId = chatSessionPicks.pickFor(chatId)
+      if (sessionId !== undefined) pinned.set(sessionId, chatId)
+    }
+    for (const [sessionId, chatId] of pinned) {
+      if (unwound) return
+      if (bySession.has(sessionId)) continue
+      try {
+        const { presentCall } = await compositionFor(sessionId)
+        compositions.delete(sessionId)
+        // Disposal or an inbound message may have landed while this composed.
+        // Either way this entry is no longer this pass's to write — but the
+        // remaining pinned chats still are, so skip rather than abandon them.
+        if (unwound) return
+        if (bySession.has(sessionId)) continue
+        bySession.set(sessionId, {
+          chatId,
+          // A pinned chat is a direct conversation in this deployment's terms:
+          // it is the one the operator named, and approval/ask authorization
+          // reads the chat kind to decide who may answer.
+          chatType: 'p2p',
+          renderer: renderFor(chatId, presentCall),
+        })
+        notify(`lark-channel: chat ${chatId} is bound to ${sessionId} again`)
+      } catch (error) {
+        notify(`lark-channel: could not bind chat ${chatId} to ${sessionId} at startup: ${failureDetail(error)}`)
+      }
+    }
   }
 
   /** Mark a message as being worked on. Best-effort: the app may lack the scope. */
@@ -1378,22 +1506,69 @@ export function installBridge(
       runningBySession.delete(releasedId)
       callSnapshots.delete(releasedId)
       aimBySession.delete(releasedId)
+      // Unbind the chat-side renderer too: `bySession` is what routes host
+      // session events back to a chat (see the `session/event` handler), and a
+      // released session that stays live under another owner (e.g. the desktop
+      // GUI) would otherwise keep mirroring its events into this thread after
+      // the conversation switched away. In-flight renders from before the
+      // release are already closed by the release; new events stop here.
+      bySession.delete(releasedId)
       questions.cancelSession(releasedId)
     }
   }
 
   /** Everything `/status` reports, read fresh from channel state. */
-  const statusFieldsFor = (subject: ConversationSubject): StatusFields => {
+  const statusFieldsFor = async (subject: ConversationSubject): Promise<StatusFields> => {
     const sessionId = sessionIdOf(subject.key)
     const override = chatModels.routeFor(subject.key)
     const route = override === undefined ? deploymentRoute() : formatRoute(override)
     // Meters come off the LIVE session: a conversation whose agent has not been
     // built yet has spent nothing, and reading its stored log to say so would
-    // load a log to report a zero.
-    const live = (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
-    const meters = readMeters(projections(), live?.session)
+    // load a log to report a zero. The title rides the same snapshot, so it
+    // costs nothing beyond what the meters already read.
+    //
+    // WHOSE live session, though: this channel opens its agents through its own
+    // ladder, and the host registry's publication rules are not ours to rely on
+    // — asking it first reported an actively-driven conversation as empty, which
+    // is how `/status` lost its title and both meters. The channel's own record
+    // is authoritative (see `ConversationSessions.agentFor`); the registry stays
+    // as the fallback for an agent some other surface published.
+    const live = sessions.agentFor(sessionId)
+      ?? (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
+    let meters = readMeters(projections(), live?.session)
+    // A conversation with no live session still HAS meters — they were folded
+    // into the durable cache, which is what the host's own session list reads
+    // when nothing is running. `/status` is typed precisely in that state, so
+    // the same cache answers here rather than reporting the chat as empty.
+    if (meters.context === undefined && meters.usage === undefined) {
+      try {
+        const cache = ctx.get('sessionProjectionCache') as DurableProjectionCache | undefined
+        // The cache binds a stored record to a lifecycle by the header's
+        // version/createdAt/cwd/isSeeded, so an id alone matches nothing and
+        // silently reports "nothing cached". The corpus listing is where this
+        // channel can read a whole header without opening a log.
+        const found = (await sessionQuery()?.listSessions(commandSignal()).catch(() => []))
+          ?.find(record => record.header?.id === sessionId)?.header
+        const stored = found?.id === undefined ? undefined : cache?.cachedSnapshot({ ...found, id: found.id })
+        if (stored !== undefined) {
+          const cached = metersFromValues(stored.values)
+          meters = { ...cached, ...meters.title === undefined ? {} : { title: meters.title } }
+        }
+      } catch {
+        // A cache that cannot be read is one this report does without.
+      }
+    }
+    // The title may still be absent from both — a session whose title event has
+    // not been folded. Fold it from the store: one title read, cold path only.
+    let title = meters.title
+    if (title === undefined) {
+      const query = sessionQuery()
+      if (query !== undefined) title = (await readTitles(query, [sessionId], commandSignal())).get(sessionId)
+    }
     return {
       ...meters,
+      ...title === undefined ? {} : { title },
+      recent: lastSaidByChat.get(subject.chatId),
       workspace: chatWorkspaces.pathFor(subject.key),
       workspaceIsDefault: chatWorkspaces.isDefault(subject.key),
       route,
@@ -1696,7 +1871,7 @@ export function installBridge(
         } else if (channelCommand === SESSIONS_COMMAND) {
           reply = { card: await sessionPicker(subject, msg.content) }
         } else {
-          reply = { card: renderStatusCard({ ...statusFieldsFor(subject), ...presetOf(subject) }, subject) }
+          reply = { card: renderStatusCard({ ...await statusFieldsFor(subject), ...presetOf(subject) }, subject) }
         }
         await port.send(msg.chatId, reply).catch(reportSendFailure)
       } catch (error) {
@@ -1773,6 +1948,10 @@ export function installBridge(
       // message the moment two overlap. When a turn consumes several, the last
       // claim wins: a batched answer addresses the latest ask.
       const message = chatUserMessage(msg, images, inbound)
+      // Remembered for `/status` only: one bounded line, no I/O, and the map
+      // is keyed per chat so switching sessions never mixes two rooms up.
+      const said = msg.content.replace(/\s+/g, ' ').trim()
+      if (said !== '') lastSaidByChat.set(msg.chatId, said.length > 40 ? `${said.slice(0, 40)}…` : said)
       const target = replyTargetOf(msg)
       if (targetByMessageId.size >= MAX_PENDING_TARGETS) {
         const oldest = targetByMessageId.keys().next().value
@@ -2199,7 +2378,7 @@ export function installBridge(
         toast: toast('success', TOAST.refreshed),
         card: {
           type: 'raw',
-          data: renderStatusCard({ ...statusFieldsFor(refresh), ...presetOf(refresh) }, refresh),
+          data: renderStatusCard({ ...await statusFieldsFor(refresh), ...presetOf(refresh) }, refresh),
         },
       }
     }
@@ -2340,8 +2519,11 @@ export function installBridge(
     }
     // What the list was derived under, so what it authorizes can be checked
     // against the conversation as it stands when the pick is actually written.
+    // The keyword that found the row rides the payload: without it, a session
+    // found by keyword but outside the unfiltered top-N window would never
+    // validate here.
     const before = conversationStamp(value.key)
-    const offered = await offeredSessions(value.key)
+    const offered = await offeredSessions(value.key, value.keyword ?? '')
     const choice = offered.rows.find(candidate => candidate.id === value.session)
     if (choice === undefined) {
       notify(`lark-channel: ${value.session} is no longer offered to ${value.key}`)
@@ -2369,6 +2551,13 @@ export function installBridge(
       }
     }
     await chatSessionPicks.set(value.key, choice.id === derived ? undefined : choice.id)
+    // A turn may already be running on the session this pick names — the desktop
+    // window drives the same one — so attach now rather than waiting for a
+    // message that will not come: its answer belongs in this chat, not only in
+    // the window that started it.
+    await mirrorSwitched(value, choice.id).catch((error: unknown) => {
+      notify(`lark-channel: could not mirror ${choice.id} into ${value.chatId}: ${failureDetail(error)}`)
+    })
     notify(`lark-channel: ${value.key} continues ${choice.id}`)
     return {
       toast: toast('success', choice.id === derived ? TOAST.sessionOwn : TOAST.sessionSwitched),
@@ -2446,8 +2635,14 @@ export function installBridge(
       // The row's own id LAST: a caller may hand in a payload that already
       // carries one — the click handler repaints from the value it was given —
       // and spreading that over the row would point every button at the
-      // session someone just pressed.
-      valueFor: session => marked({ kind: SESSIONS_ACTION, ...subject, session }),
+      // session someone just pressed. The keyword rides the payload so the
+      // press validates against the same narrowed list that found the row.
+      valueFor: session => marked({
+        kind: SESSIONS_ACTION,
+        ...subject,
+        session,
+        ...keyword === '' ? {} : { keyword },
+      }),
     })
   }
 
@@ -2482,6 +2677,16 @@ export function installBridge(
   const offeredSessions = async (key: string, keyword = ''): Promise<OfferedSessions> => {
     const query = sessionQuery()
     if (query === undefined) return { rows: [], hidden: 0 }
+    // The durable cache tells the coarse cut when a person last spoke in a
+    // session, by header alone. Without it the window would be cut by creation
+    // time, which drops a months-old conversation used this morning before it
+    // is ever described.
+    let recent: SessionRecently | undefined
+    try {
+      recent = ctx.get('sessionProjectionCache') as SessionRecently | undefined
+    } catch {
+      // No cache composed, or an unreadable one: rank by creation time.
+    }
     return offerSessions({
       query,
       scope: {
@@ -2493,6 +2698,7 @@ export function installBridge(
         ...keyword === '' ? {} : { keyword },
       },
       canonical: path => canonicalPathOf(path) ?? path,
+      ...recent === undefined ? {} : { recent },
       signal: commandSignal(),
       report: notify,
     })
@@ -2944,6 +3150,56 @@ export function installBridge(
     return askViaCard(binding, request, next)
   }, { prepend: true })
 
+  // Answer a question in the chat BESIDE the surface that owns the agent.
+  //
+  // The host forwards this waterfall to the desktop client through
+  // `remoteEventSource`, which pushes the request onto its `$events` queue and
+  // then WAITS for the client to answer; it calls `next()` only when the client
+  // declines. Registered in arrival order that forwarder sits ahead of this
+  // bridge, so a listener here never runs while the desktop is answering — the
+  // request is not missing, it is behind. `prepend` unshifts this hook to the
+  // front of the chain, which is the only position from which a chat can see a
+  // question the desktop is about to answer.
+  //
+  // `next()` is what keeps the desktop's own card: it runs the rest of the
+  // chain, including that forwarder. Racing it against the chat card is what
+  // makes whichever surface a person reaches first decide — the tool call is
+  // answered once, and the surface that lost sees its card go cold.
+  const answerBesideDesktop = async (
+    request: HostQuestionRequest,
+    next: () => Promise<HostQuestionAnswer>,
+  ): Promise<HostQuestionAnswer> => {
+    const sessionId = request.agent?.session.id
+    const chats = sessionId === undefined ? [] : chatSessionPicks.keysPicking(sessionId)
+    const asked = request.questions ?? []
+    // No chat to draw in, or nothing to ask: the desktop keeps it to itself.
+    if (sessionId === undefined || chats.length === 0 || asked.length === 0) return next()
+    if (request.signal?.aborted === true) return next()
+
+    const chatId = chats[0]!
+    const viaChat = (async (): Promise<HostQuestionAnswer> => {
+      const answers: QuestionAnswer[] = []
+      for (const question of asked) {
+        answers.push(await questions.ask({
+          sessionId,
+          chatId,
+          question: {
+            id: question.id,
+            question: question.question,
+            ...question.header === undefined ? {} : { header: question.header },
+            ...question.options === undefined ? {} : { options: question.options },
+            ...question.multiSelect === undefined ? {} : { multiSelect: question.multiSelect },
+          },
+          ...request.signal === undefined ? {} : { signal: request.signal },
+        }))
+      }
+      return { answers }
+    })()
+    return Promise.race([viaChat, next()])
+  }
+
+  ctx.on('user-questions/request', answerBesideDesktop, { global: true, prepend: true })
+
   // Owned live state unwinds with the fiber: agents down, open questions
   // closed, open streaming cards settled. The session store owns the agents, so
   // it does the disposing — and it leaves an adopted one running for its owner.
@@ -2973,10 +3229,15 @@ export function installBridge(
 
   // Registered last so disposal disconnects the transport first.
   ctx.effect(() => {
-    port.connect().catch((error: unknown) => {
-      notify(`lark-channel: connect failed: ${failureDetail(error)}`)
-      ctx.logger.error('lark channel connect failed: %s', error)
-    })
+    port
+      .connect()
+      // A pinned chat is bound AFTER the transport is up: binding composes the
+      // agent's world, and a failure there must not take the connection with it.
+      .then(() => bindPinnedChats())
+      .catch((error: unknown) => {
+        notify(`lark-channel: connect failed: ${failureDetail(error)}`)
+        ctx.logger.error('lark channel connect failed: %s', error)
+      })
     return () => port.disconnect().catch(reportSendFailure)
   }, 'lark:connect')
 }

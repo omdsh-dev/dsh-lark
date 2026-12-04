@@ -110,7 +110,11 @@ export async function runCommandLine(
   if (commands === undefined) {
     return { reply: `⚠️ 本部署没有组合命令运行时，\`/${name}\` 无法执行。`, resolved: false }
   }
-  const execution = await commands.execute(agent, trimmed, signal)
+  // The empty array is `submittedAttachments`, holding the signal's slot. The
+  // host signs this `execute(agent, line, attachments, signal)` and reads the
+  // fourth unconditionally, so passing the signal third left it undefined and
+  // every command threw "Cannot read properties of undefined" before running.
+  const execution = await commands.execute(agent, trimmed, [], signal)
   if (execution === undefined) {
     return { reply: `⚠️ 未知命令 \`/${name}\`。\n\n${helpText(commands, agent)}`, resolved: false }
   }
