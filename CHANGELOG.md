@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A first connection that fails before the machine has a usable network is retried instead of leaving the channel deaf for the whole session. The host mounts plugins during boot, before the WLAN is necessarily up: resolving the bot identity times out, `connect()` rejects, and nothing retries it — the transport's keepalive is only started by a successful connect, and the reconnect watchdog supervises a connection that once existed. Retries back off from 30 seconds to five minutes, and the operator console says which attempt is retrying and when the channel came back.
+
 ## 0.0.7 — 2026-08-19
 
 Thanks to @HarveyZed for `/session` (#9, the groundwork for `/sessions`),

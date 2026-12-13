@@ -101,6 +101,27 @@ describe('dsh-lark-channel', () => {
     await harness.dispose()
   })
 
+  it('retries a first connect that failed before the machine had a network', async () => {
+    // The host mounts plugins during boot, before the WLAN is necessarily up:
+    // resolving the bot identity times out and connect() rejects. Nothing else
+    // retries it — the transport's keepalive starts only after a successful
+    // connect, and the reconnect watchdog only supervises a connection that
+    // once existed — so, unretried, the channel stays deaf for the session.
+    const { internals } = await import('../src/runtime.ts')
+    internals.bootstrapBackoffMs = [10]
+    try {
+      const harness = await mountChannel({}, { connectFailures: 1 })
+      await vi.waitFor(() => { expect(harness.fake.state.connects).toBe(2) })
+      await vi.waitFor(() => {
+        expect(harness.notices.some(line => line.includes('connected after 1 failed attempt'))).toBe(true)
+      })
+      expect(harness.notices.some(line => line.includes('connect failed (attempt 1)'))).toBe(true)
+      await harness.dispose()
+    } finally {
+      delete internals.bootstrapBackoffMs
+    }
+  })
+
   it('drives one agent per chat from inbound messages', async () => {
     const harness = await mountChannel()
     await harness.fake.emitMessage(fakeMessage({ content: 'first' }))

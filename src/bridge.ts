@@ -453,6 +453,23 @@ const RECONNECT_DEADLINE_MS = 3 * 60 * 1000
 const RECONNECT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const
 
 /**
+ * Retry delays for the *first* connect; the last entry repeats forever.
+ *
+ * A first connect can fail for a reason that has nothing to do with the
+ * platform: the host mounts this plugin while the machine is still bringing its
+ * network up, so resolving the bot identity times out. Nothing else would ever
+ * retry it — the transport's keepalive starts only after a successful connect,
+ * and the reconnect watchdog supervises a connection that once existed — so the
+ * channel stays deaf until a human restarts it. Observed: an app started at
+ * 14:20 with the WLAN still coming up answered no message for the session.
+ *
+ * The platform meters connection attempts, so the schedule backs off rather
+ * than retrying every few seconds: first retry after 30s — enough for a network
+ * that is merely late — then minutes apart.
+ */
+const BOOTSTRAP_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const
+
+/**
  * Rebuild budget. The platform meters connection attempts, so an outage that
  * never resolves must not have this watchdog hammering it: under the backoff
  * above a genuinely degraded link uses roughly eight attempts an hour, which
@@ -728,6 +745,8 @@ export function installBridge(
     readonly backoffMs?: readonly number[]
     readonly quotaWindowMs?: number
     readonly quotaLimit?: number
+    /** Delays before retrying a failed *first* connect; the last entry repeats. */
+    readonly bootstrapBackoffMs?: readonly number[]
   },
 ): void {
   const bySession = new Map<string, ChatBinding>()
@@ -2972,11 +2991,41 @@ export function installBridge(
   }, 'lark:agents')
 
   // Registered last so disposal disconnects the transport first.
+  //
+  // The first connect is retried, because it can fail before this machine has
+  // any network at all — the host mounts plugins very early at boot. Neither
+  // safety below would catch that: the transport's keepalive only starts once a
+  // connect succeeded, and the reconnect watchdog only supervises a connection
+  // that once existed. Left alone, a start during a network that was one second
+  // late stays deaf for the life of the process.
   ctx.effect(() => {
-    port.connect().catch((error: unknown) => {
-      notify(`lark-channel: connect failed: ${failureDetail(error)}`)
-      ctx.logger.error('lark channel connect failed: %s', error)
-    })
-    return () => port.disconnect().catch(reportSendFailure)
+    let disposed = false
+    let timer: NodeJS.Timeout | undefined
+    let failures = 0
+    const retry = (): void => {
+      if (disposed) return
+      port.connect().then(() => {
+        if (failures > 0) notify(`lark-channel: connected after ${failures} failed attempt(s)`)
+        failures = 0
+      }).catch((error: unknown) => {
+        if (disposed) return
+        failures += 1
+        const delays = liveness?.bootstrapBackoffMs ?? BOOTSTRAP_BACKOFF_MS
+        const delay = delays[Math.min(failures - 1, delays.length - 1)] ?? RECONNECT_DEADLINE_MS
+        notify(
+          `lark-channel: connect failed (attempt ${failures}): ${failureDetail(error)}; `
+          + `retrying in ${Math.round(delay / 1000)}s`,
+        )
+        ctx.logger.error('lark channel connect failed: %s', error)
+        timer = setTimeout(retry, delay)
+        timer.unref?.()
+      })
+    }
+    retry()
+    return () => {
+      disposed = true
+      if (timer !== undefined) clearTimeout(timer)
+      return port.disconnect().catch(reportSendFailure)
+    }
   }, 'lark:connect')
 }
