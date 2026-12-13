@@ -105,6 +105,8 @@ export function createFakePort() {
   const state = {
     connects: 0,
     disconnects: 0,
+    /** Reject this many `connect()` calls, as a machine with no network yet does. */
+    failConnects: 0,
     subscriptions: 0,
     failNextSend: false,
     /** Reject every `stream()` call, as a deployment without card permissions would. */
@@ -155,7 +157,13 @@ export function createFakePort() {
   }
 
   const port: ChannelPort = {
-    async connect() { state.connects += 1 },
+    async connect() {
+      state.connects += 1
+      if (state.failConnects > 0) {
+        state.failConnects -= 1
+        throw new Error('connect failed (fake)')
+      }
+    },
     async disconnect() { state.disconnects += 1 },
     async getChatMembers(chatId) {
       memberLookups.push(chatId)
@@ -745,6 +753,8 @@ export async function mountChannel(
     agentsCanRegisterTools?: boolean
     /** The `credentials` seam the app secret is stored behind. */
     credentials?: object
+    /** Fail this many first connects, as a host started before the network is up does. */
+    connectFailures?: number
   } = {},
 ) {
   const ctx = new Context()
@@ -782,6 +792,7 @@ export async function mountChannel(
   if (services.commands !== undefined) ctx.provide('commands', services.commands)
   if (services.attachments !== undefined) ctx.provide('attachments', services.attachments)
   const fake = createFakePort()
+  if (services.connectFailures !== undefined) fake.state.failConnects = services.connectFailures
   const portConfigs: ChannelConfig[] = []
   const notices: string[] = []
   const originalCreatePort = internals.createPort

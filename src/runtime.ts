@@ -163,6 +163,8 @@ export const internals: {
   reissueFloorMs?: number
   /** Reconnect-watchdog deadline override; absent keeps the bridge default. */
   reconnectDeadlineMs?: number
+  /** Bootstrap retry delays override; absent keeps the bridge default. */
+  bootstrapBackoffMs?: readonly number[]
   /** How an onboarded secret is stored; substituted in tests. */
   storeSecret: typeof storeAppSecret
 } = {
@@ -209,7 +211,12 @@ export function apply(ctx: Context, config: Config): void {
       internals.notify,
       authorization,
       persistState,
-      internals.reconnectDeadlineMs === undefined ? undefined : { deadlineMs: internals.reconnectDeadlineMs },
+      internals.reconnectDeadlineMs === undefined && internals.bootstrapBackoffMs === undefined
+        ? undefined
+        : {
+            ...internals.reconnectDeadlineMs === undefined ? {} : { deadlineMs: internals.reconnectDeadlineMs },
+            ...internals.bootstrapBackoffMs === undefined ? {} : { bootstrapBackoffMs: internals.bootstrapBackoffMs },
+          },
     )
   }
 
