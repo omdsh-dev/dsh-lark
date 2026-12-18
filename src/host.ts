@@ -436,13 +436,19 @@ export interface HostSettingsScope {
   update(patch: object): Promise<unknown>
 }
 
-/** The `settings` user-settings service (subset of `SettingsProvider`). */
+/** The `settings` user-settings service (subset of the host service across DSH 0.2 and 0.3). */
 export interface HostSettings {
   /**
-   * Register a namespace schema; the registration is an effect on the calling
-   * fiber. Duplicate namespaces and stored sections the schema rejects fail loud.
+   * DSH 0.2: register a namespace schema; the registration is an effect on the
+   * calling fiber. Duplicate namespaces and stored sections the schema rejects
+   * fail loud.
    */
-  register(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  register?(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  /**
+   * DSH 0.3+: deep-merge a patch of volatile fields into profile entry `ns`
+   * and persist it through the profile patch without remounting the plugin.
+   */
+  update?(ns: string, patch: object): Promise<unknown>
 }
 
 /**
