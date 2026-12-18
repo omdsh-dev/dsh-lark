@@ -228,11 +228,28 @@ export function apply(ctx: Context, config: Config): void {
     const settings = ctx.get('settings') as HostSettings | undefined
     if (settings !== undefined) {
       try {
-        const scope = settings.register(identity.settingsNamespace, Config, { base: config })
-        resolved = resolveConfig(scope.get() as Config)
-        persistState = async (patch) => {
-          await scope.update(patch)
-          return true
+        if (typeof settings.register === 'function') {
+          // DSH 0.2: namespace registration with its own settings document.
+          const scope = settings.register(identity.settingsNamespace, Config, { base: config })
+          resolved = resolveConfig(scope.get() as Config)
+          persistState = async (patch) => {
+            await scope.update(patch)
+            return true
+          }
+        } else if (typeof settings.update === 'function') {
+          // DSH 0.3+: settings are the profile entry's volatile fields, keyed
+          // by the entry id (`lark-channel` for the unnamed row).
+          const fiberEntry = (ctx.fiber as { entry?: { options?: { id?: string } } } | undefined)?.entry
+          const editor = ctx.get('configEditor') as { entries?: () => Array<{ options: { id: string } }> } | undefined
+          const ns = fiberEntry?.options?.id
+            ?? editor?.entries?.().find(row => row.options.id === identity.settingsNamespace)?.options.id
+            ?? identity.settingsNamespace
+          persistState = async (patch) => {
+            await settings.update!(ns, patch)
+            return true
+          }
+        } else {
+          throw new Error('settings service has neither register() nor update()')
         }
         // Onboarding hands the secret to the credentials seam and records only
         // the reference, so the settings document never learns it.

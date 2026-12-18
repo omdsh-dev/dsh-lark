@@ -290,8 +290,20 @@ export interface ResolvedConfig {
   approvers: string[]
 }
 
-/** Loader-visible configuration schema and defaults. */
-export const Config: z<Config> = z.object({
+/** Read a volatile config reference (DSH 0.3+) or a plain value (older hosts / direct callers). */
+function readConfigValue<T>(value: T | { get(): T }): T {
+  return value !== null && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function'
+    ? (value as { get(): T }).get()
+    : value as T
+}
+
+/**
+ * Loader-visible configuration schema and defaults.
+ * The four managed-state dictionaries are volatile so DSH 0.3+'s settings service
+ * persists them live via `settings.update(entryId, patch)` without remounting the
+ * plugin; the schema output wraps them in Volatile refs, unwrapped in resolveConfig.
+ */
+export const Config = z.object({
   instance: z.string(),
   appId: z.string(),
   appSecret: z.string().role('secret'),
@@ -299,10 +311,10 @@ export const Config: z<Config> = z.object({
   domain: z.string(),
   cwd: z.string(),
   workspaceRoots: z.array(String),
-  chatWorkspaces: z.dict(String).default({}),
-  chatModels: z.dict(String).default({}),
-  chatEpochs: z.dict(String).default({}),
-  chatSessions: z.dict(String).default({}),
+  chatWorkspaces: z.dict(String).default({}).volatile(),
+  chatModels: z.dict(String).default({}).volatile(),
+  chatEpochs: z.dict(String).default({}).volatile(),
+  chatSessions: z.dict(String).default({}).volatile(),
   provider: z.string(),
   model: z.string(),
   preset: z.string(),
@@ -323,7 +335,7 @@ export const Config: z<Config> = z.object({
   senderAllowlist: z.array(String),
   groupAllowlist: z.array(String),
   approvers: z.array(String),
-})
+}) as unknown as z<Config>
 
 /**
  * Resolve the same defaults for direct callers that bypass Cordis Loader.
@@ -334,10 +346,10 @@ export function resolveConfig(config: Config): ResolvedConfig {
   return {
     ...config,
     workspaceRoots: config.workspaceRoots ?? [],
-    chatWorkspaces: config.chatWorkspaces ?? {},
-    chatModels: config.chatModels ?? {},
-    chatEpochs: config.chatEpochs ?? {},
-    chatSessions: config.chatSessions ?? {},
+    chatWorkspaces: readConfigValue(config.chatWorkspaces as Config['chatWorkspaces'] | { get(): Config['chatWorkspaces'] }) ?? {},
+    chatModels: readConfigValue(config.chatModels as Config['chatModels'] | { get(): Config['chatModels'] }) ?? {},
+    chatEpochs: readConfigValue(config.chatEpochs as Config['chatEpochs'] | { get(): Config['chatEpochs'] }) ?? {},
+    chatSessions: readConfigValue(config.chatSessions as Config['chatSessions'] | { get(): Config['chatSessions'] }) ?? {},
     sessionScope: config.sessionScope ?? 'chat',
     output: config.output ?? 'cot',
     showProcess: config.showProcess ?? true,
